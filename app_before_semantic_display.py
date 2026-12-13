@@ -1,0 +1,955 @@
+from incident_report import approval_review_reason, build_incident_report
+from order_telemetry import LABEL as LOCAL_TELEMETRY_LABEL, SCENARIO as LOCAL_TELEMETRY
+from remediation_scenarios import REMEDIATION_SCENARIOS
+
+import streamlit as st
+import pandas as pd
+
+from investigation_evaluation import (
+    SCENARIOS,
+    evaluate_investigation,
+    validate_citations,
+)
+
+from api_client import (
+    APIError,
+    check_health,
+    create_incident,
+    get_incidents,
+    get_incident,
+    get_audit_events,
+    get_llm_metrics,
+    investigate_incident,
+    get_investigation_history,
+    submit_remediation,
+)
+
+
+def show_citation_validation(result):
+    documents = result.get("retrieved_knowledge", [])
+    if documents:
+        with st.expander("Retrieved operational knowledge"):
+            for document in documents:
+                st.caption(f'Hop {document["hop"]} · {document["document"]}')
+                st.text(document["content"])
+    critic = result.get("critic_review")
+
+    if critic:
+        with st.expander("Critic Agent Review", expanded=True):
+
+            verdict = critic.get("verdict", "unavailable")
+
+            if verdict == "accepted":
+                st.success("Critic accepted the diagnosis.")
+
+            elif verdict == "needs_revision":
+                st.warning("Critic recommends diagnosis revision.")
+
+            elif verdict == "skipped":
+                st.info("Critic review was skipped.")
+
+            else:
+                st.warning("Human review required.")
+
+            st.markdown("**Review reason:**")
+            st.write(critic.get("reason", ""))
+
+            revised = critic.get("revised_hypothesis")
+
+            if revised:
+                st.markdown("**Suggested hypothesis:**")
+                st.write(revised)
+
+            metrics = critic.get("metrics", {})
+
+            if metrics:
+                latency = metrics.get("latency_seconds", 0)
+
+                st.caption(
+                    f"Critic Agent latency: {latency:.2f} seconds"
+                )
+
+    revision = result.get("revision")
+
+    if revision:
+
+        status = revision.get("status")
+
+        if status == "revision_validated":
+
+            st.success(
+                "Critic revision passed telemetry validation."
+            )
+
+            with st.expander(
+                "Hypothesis Revision History",
+                expanded=True
+            ):
+
+                st.markdown("**Original hypothesis:**")
+                st.write(
+                    revision.get("original_hypothesis")
+                )
+
+                st.markdown("**Validated revision:**")
+                st.write(
+                    revision.get("revised_hypothesis")
+                )
+
+                st.caption(revision.get("reason", ""))
+
+        elif status == "human_review_required":
+
+            st.warning(
+                "Diagnosis requires human review."
+            )
+
+            st.caption(revision.get("reason", ""))
+
+
+    trace = result.get("workflow_trace")
+    if trace:
+        st.caption(f'{trace["engine"]} · MCP tool: {trace["tool"]} · Window end: {trace["window_end_utc"]}')
+    if result.get("model_used") is False:
+        st.caption("Based on request counts. Ollama was skipped.")
+        return
+    if result.get("grounding_review"):
+        st.warning("Diagnosis needs review. " + result["grounding_review"])
+    if result.get("evidence_ids"):
+        st.caption("Matched evidence IDs: " + ", ".join(f"[{item}]" for item in result["evidence_ids"]))
+    validation = result.get("citation_validation")
+    if validation and validation["status"] == "review":
+        reasons = []
+        if validation["missing_ids"]:
+            reasons.append("Missing required references: " + ", ".join(validation["missing_ids"]))
+        if validation["unknown_ids"]:
+            reasons.append("Absent from supplied evidence: " + ", ".join(validation["unknown_ids"]))
+        st.warning("Evidence citations need review. " + ". ".join(reasons) + ".")
+    elif validation and validation["status"] == "pass" and not result.get("grounding_review"):
+        st.caption("Evidence citation check passed.")
+
+
+# ---------------------------------------
+# Page configuration
+# ---------------------------------------
+
+st.set_page_config(
+    page_title="Agentic AIOps",
+    page_icon="⚙️",
+    layout="wide"
+)
+
+
+# ---------------------------------------
+# Application header
+# ---------------------------------------
+
+st.title("⚙️ Agentic AIOps")
+
+st.caption(
+    "Intelligent Incident Management "
+    "and Root Cause Analysis"
+)
+
+
+# ---------------------------------------
+# Backend health check
+# ---------------------------------------
+
+try:
+
+    health = check_health()
+
+    st.sidebar.success("Backend connected")
+
+    st.sidebar.write(
+        "LLM:", health["llm_model"]
+    )
+
+    st.sidebar.write(
+        "Database:", health["database"]
+    )
+
+    st.sidebar.info(
+        "Mode: Local development"
+    )
+
+except APIError as error:
+
+    st.error(str(error))
+
+    st.stop()
+
+
+# ---------------------------------------
+# Sidebar navigation
+# ---------------------------------------
+
+page = st.sidebar.radio(
+    "Navigation",
+    [
+        "Incident Workspace",
+        "Dashboard",
+        "Incident Management",
+        "AI Investigation",
+        "Remediation & Approval",
+        "AI Observability",
+        "Investigation Evaluation",
+    ]
+)
+
+st.sidebar.divider()
+
+st.sidebar.caption(
+    "Agentic AIOps v1.0"
+)
+
+st.sidebar.button("Refresh data")
+
+
+# ---------------------------------------
+# Retrieve incident records
+# ---------------------------------------
+
+try:
+
+    incidents = get_incidents()
+
+except APIError as error:
+
+    st.error(str(error))
+
+    st.stop()
+
+
+# ---------------------------------------
+# Module 1: Dashboard
+# ---------------------------------------
+
+if page == "Incident Workspace":
+    st.title("Incident Workspace")
+    if not incidents:
+        st.info("Create an incident under Incident Management.")
+    else:
+        by_id = {item["id"]: item for item in incidents}
+        incident_id = st.selectbox(
+            "Incident", list(by_id),
+            format_func=lambda key: f'{by_id[key]["title"]} · {key}',
+        )
+        incident = by_id[incident_id]
+        severity, status, service = st.columns(3)
+        severity.metric("Severity", incident["severity"])
+        status.metric("Status", incident["status"])
+        service.metric("Service", incident["service"])
+        st.write(incident["description"])
+
+        try:
+            history = get_investigation_history(incident_id)
+            audit = get_audit_events(incident_id)["events"]
+            entries = {item["id"]: item for item in history}
+            entry = None
+            if entries:
+                saved_id = st.selectbox(
+                    "Saved investigation", list(entries),
+                    format_func=lambda key: f'#{key} · {entries[key]["scenario"] or "Report only"} · {entries[key]["created_at"]}',
+                    key=f"workspace-run:{incident_id}",
+                )
+                entry = entries[saved_id]
+            else:
+                st.info("Run an investigation from AI Investigation to add a saved result.")
+
+            evidence, findings, evaluation, approval = st.tabs(
+                ["Evidence", "AI Findings", "Evaluation", "Approval & Recovery"]
+            )
+            if entry:
+                result = entry["result"]
+                scenario = entry["scenario"]
+                with evidence:
+                    st.caption(result.get("evidence_source") or ("Simulated telemetry" if result.get("evidence") else "Incident report only"))
+                    for item in result.get("evidence", []):
+                        st.text(item)
+                with findings:
+                    st.write("Hypothesis:", result["hypothesis"])
+                    st.write("Next check:", result["next_check"])
+                with evaluation:
+                    if scenario in SCENARIOS:
+                        checks = evaluate_investigation(scenario, result)
+                        for column, (label, passed) in zip(st.columns(len(checks)), checks.items()):
+                            column.metric(label, "Pass" if passed else "Review")
+                    elif result.get("citation_validation"):
+                        show_citation_validation(result)
+                    else:
+                        st.info("No evaluation is available for this saved run.")
+                with approval:
+                    plan = REMEDIATION_SCENARIOS.get(scenario)
+                    decision = next((
+                        event for event in reversed(audit)
+                        if event["event_type"] == "SIMULATED_REMEDIATION"
+                        and event["details"].get("investigation_id") == entry["id"]
+                    ), None)
+                    if decision:
+                        details = decision["details"]
+                        st.write("Recorded decision:", details["decision"].capitalize())
+                        st.caption(decision["created_at"])
+                        after = details["after_error_rate"]
+                        if after is not None:
+                            st.write(f'Simulated {details.get("metric") or (plan or {}).get("metric", "error rate")}: {details["before_error_rate"]:g}% → {after:g}%')
+                            st.write("Recovery verified:", "Yes" if details["verified"] else "No")
+                        st.write("Status after decision:", details["status"])
+                    elif plan and plan["service"] == incident["service"] and incident["status"] == "OPEN":
+                        st.write("Proposed simulated action:", plan["action"])
+                        reason = approval_review_reason(scenario, result)
+                        if reason:
+                            st.warning(reason)
+                        outcome = st.selectbox(
+                            "Simulated recovery outcome", list(plan["outcomes"]),
+                            format_func=lambda choice: f'{plan["metric"]} at {plan["outcomes"][choice]:g}%',
+                            key=f'workspace-outcome:{entry["id"]}',
+                        )
+                        accept, reject = st.columns(2)
+                        if accept.button("Approve and simulate", disabled=bool(reason)):
+                            submit_remediation(incident_id, entry["id"], "approve", outcome)
+                            st.rerun()
+                        if reject.button("Reject proposal"):
+                            submit_remediation(incident_id, entry["id"], "reject")
+                            st.rerun()
+                    else:
+                        st.info("This saved run has no pending simulated proposal.")
+            st.download_button(
+                "Download incident report", build_incident_report(incident, entry, audit),
+                file_name=f"{incident_id}-report.md", mime="text/markdown",
+            )
+        except APIError as error:
+            st.error(str(error))
+
+
+elif page == "Dashboard":
+
+    st.header("Incident Dashboard")
+
+    total = len(incidents)
+
+    open_count = sum(
+        item["status"] == "OPEN"
+        for item in incidents
+    )
+
+    critical_count = sum(
+        item["severity"] == "CRITICAL"
+        for item in incidents
+    )
+
+    resolved_count = sum(
+        item["status"] == "RESOLVED"
+        for item in incidents
+    )
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    col1.metric("Total Incidents", total)
+
+    col2.metric("Open Incidents", open_count)
+
+    col3.metric("Critical Incidents", critical_count)
+
+    col4.metric("Resolved Incidents", resolved_count)
+
+    st.divider()
+
+    if incidents:
+
+        df = pd.DataFrame(incidents)
+
+        left, right = st.columns(2)
+
+        with left:
+
+            st.subheader("Incidents by Severity")
+
+            st.bar_chart(
+                df["severity"].value_counts()
+            )
+
+        with right:
+
+            st.subheader("Incidents by Status")
+
+            st.bar_chart(
+                df["status"].value_counts()
+            )
+
+        st.subheader("Recent Incidents")
+
+        st.dataframe(
+            df[
+                [
+                    "id",
+                    "title",
+                    "service",
+                    "severity",
+                    "status",
+                    "created_at"
+                ]
+            ],
+            hide_index=True
+        )
+
+    else:
+
+        st.info("No incidents available.")
+
+
+# ---------------------------------------
+# Module 2: Incident Management
+# ---------------------------------------
+
+elif page == "Incident Management":
+
+    st.header("Incident Management")
+
+    st.subheader("Create New Incident")
+
+    with st.form("incident_form"):
+
+        title = st.text_input(
+            "Incident Title",
+            max_chars=150
+        )
+
+        service = st.selectbox(
+            "Affected Service",
+            [
+                "payment-service",
+                "order-service",
+                "database",
+                "inventory-service",
+                "auth-service",
+                "notification-service"
+            ]
+        )
+
+        description = st.text_area(
+            "Incident Description",
+            max_chars=3000
+        )
+
+        severity = st.selectbox(
+            "Severity",
+            [
+                "LOW",
+                "MEDIUM",
+                "HIGH",
+                "CRITICAL"
+            ],
+            index=1
+        )
+
+        submitted = st.form_submit_button(
+            "Create Incident"
+        )
+
+        if submitted:
+
+            if (
+                len(title.strip()) < 3
+                or len(description.strip()) < 10
+            ):
+
+                st.warning(
+                    "Enter a valid title and description."
+                )
+
+            else:
+
+                try:
+
+                    incident = create_incident(
+                        {
+                            "title": title,
+                            "service": service,
+                            "description": description,
+                            "severity": severity
+                        }
+                    )
+
+                    st.success(
+                        "Incident created successfully!"
+                    )
+
+                    st.write(
+                        "Incident ID:", incident["id"]
+                    )
+
+                    incidents = get_incidents()
+
+                except APIError as error:
+
+                    st.error(str(error))
+
+    st.divider()
+
+    st.subheader("Existing Incidents")
+
+    if incidents:
+
+        df = pd.DataFrame(incidents)
+
+        severity_filter = st.selectbox(
+            "Filter by severity",
+            [
+                "ALL",
+                "LOW",
+                "MEDIUM",
+                "HIGH",
+                "CRITICAL"
+            ]
+        )
+
+        if severity_filter != "ALL":
+
+            df = df[
+                df["severity"] == severity_filter
+            ]
+
+        st.dataframe(
+            df[
+                [
+                    "id",
+                    "title",
+                    "service",
+                    "severity",
+                    "status"
+                ]
+            ],
+            hide_index=True
+        )
+
+    else:
+
+        st.info("No incidents found.")
+
+
+# ---------------------------------------
+# Module 3: AI Investigation
+# ---------------------------------------
+
+elif page == "AI Investigation":
+
+    st.header("AI Incident Investigation")
+
+    if not incidents:
+
+        st.info("Create an incident first.")
+
+    else:
+
+        incident_ids = [
+            item["id"]
+            for item in incidents
+        ]
+
+        selected_id = st.selectbox(
+            "Select Incident",
+            incident_ids,
+            format_func=lambda incident_id: next(
+                item["title"]
+                for item in incidents
+                if item["id"] == incident_id
+            )
+        )
+
+        try:
+
+            incident = get_incident(selected_id)
+
+            st.subheader(incident["title"])
+
+            st.write(
+                "Incident ID:", incident["id"]
+            )
+
+            st.write(
+                "Service:", incident["service"]
+            )
+
+            st.write(
+                "Severity:", incident["severity"]
+            )
+
+            st.write(
+                "Status:", incident["status"]
+            )
+
+            st.write(incident["description"])
+
+            st.divider()
+
+            st.subheader("Root Cause Analysis")
+
+            if incident["root_cause"]:
+
+                st.write(incident["root_cause"])
+
+            else:
+
+                st.info(
+                    "AI investigation has not "
+                    "been performed yet."
+                )
+
+            st.subheader("Recommended Remediation")
+
+            if incident["remediation"]:
+
+                st.write(incident["remediation"])
+
+            else:
+
+                st.info(
+                    "No remediation recommendation yet."
+                )
+
+            scenario_options = {
+                "inventory-service": {
+                    "workers_stopped": "Simulated: workers stopped",
+                    "workers_overloaded": "Simulated: workers overloaded",
+                },
+                "auth-service": {
+                    "signing_key_rotation": "Simulated: signing-key rotation",
+                },
+                "order-service": {
+                    "missing_config": "Simulated: missing configuration",
+                    LOCAL_TELEMETRY: LOCAL_TELEMETRY_LABEL,
+                },
+            }
+
+            scenario = ""
+            service_options = scenario_options.get(incident["service"])
+            if service_options:
+                options = {"": "Report only", **service_options}
+                scenario = st.selectbox(
+                    "Investigation evidence",
+                    options=list(options),
+                    format_func=options.get,
+                    key=f"scenario:{selected_id}",
+                )
+
+            result_key = f"investigation:{selected_id}:{scenario}"
+
+            if st.button("Start AI Investigation", key=f"start:{selected_id}"):
+                with st.spinner("Analyzing the incident with Ollama..."):
+                    st.session_state[result_key] = investigate_incident(selected_id, scenario)
+
+            analysis = st.session_state.get(result_key)
+            if analysis:
+                st.subheader("Preliminary investigation")
+
+                if analysis.get("evidence"):
+                    st.caption(f'Supporting evidence · {analysis.get("evidence_source", "simulated telemetry")}')
+                    for item in analysis["evidence"]:
+                        st.text(item)
+                else:
+                    st.caption("Based on the incident report. Telemetry is pending.")
+
+                show_citation_validation(analysis)
+                st.write("Hypothesis:", analysis["hypothesis"])
+                st.write("Next check:", analysis["next_check"])
+                st.write(
+                    "Model latency:",
+                    f'{analysis["metrics"]["latency_seconds"]:.2f} seconds'
+                    if analysis.get("model_used", True) else "Not run",
+                )
+
+            st.subheader("Investigation history")
+            history = get_investigation_history(selected_id)
+
+            if not history:
+                st.caption("No saved investigations for this incident.")
+
+            for entry in history:
+                saved = entry["result"]
+                scenario_label = (
+                    scenario_options.get(incident["service"], {}).get(entry["scenario"])
+                    or entry["scenario"].replace("_", " ").capitalize()
+                    or "Report only"
+                )
+
+                with st.expander(f'{scenario_label} · {entry["created_at"]}'):
+                    show_citation_validation(saved)
+                    st.write("Hypothesis:", saved["hypothesis"])
+                    st.write("Next check:", saved["next_check"])
+
+                    if saved["evidence"]:
+                        st.caption(f'Supporting evidence · {saved.get("evidence_source", "simulated telemetry")}')
+                        for item in saved["evidence"]:
+                            st.text(item)
+
+                    st.write(
+                        "Model latency:",
+                        f'{saved["metrics"]["latency_seconds"]:.2f} seconds'
+                        if saved.get("model_used", True) else "Not run",
+                    )
+
+        except APIError as error:
+
+            st.error(str(error))
+
+
+# ---------------------------------------
+# Module 4: Remediation & Approval
+# ---------------------------------------
+
+elif page == "Remediation & Approval":
+
+    st.header("Remediation & Human Approval")
+
+    st.warning(
+        "All remediation actions will be simulated."
+    )
+
+    supported_services = {item["service"] for item in REMEDIATION_SCENARIOS.values()}
+    eligible = {
+        item["id"]: item for item in incidents if item["service"] in supported_services
+    }
+    if not eligible:
+        st.info("Create an order-service or auth-service incident to try simulated remediation.")
+    else:
+        incident_id = st.selectbox(
+            "Incident", list(eligible),
+            format_func=lambda value: eligible[value]["title"],
+        )
+        try:
+            history = [
+                entry for entry in get_investigation_history(incident_id)
+                if REMEDIATION_SCENARIOS.get(entry["scenario"], {}).get("service")
+                == eligible[incident_id]["service"]
+            ]
+            events = get_audit_events(incident_id)["events"]
+            decisions = {
+                event["details"]["investigation_id"]: event["details"]
+                for event in events if event["event_type"] == "SIMULATED_REMEDIATION"
+            }
+            if not history:
+                st.info("Run a supported simulated investigation for this incident first.")
+            else:
+                entries = {entry["id"]: entry for entry in history}
+                investigation_id = st.selectbox(
+                    "Saved investigation", list(entries),
+                    format_func=lambda value: entries[value]["created_at"],
+                    key=f"remediation-investigation:{incident_id}",
+                )
+                entry = entries[investigation_id]
+                result = entry["result"]
+                st.write("Hypothesis:", result["hypothesis"])
+
+                review_result = dict(result)
+                if "citation_validation" not in review_result:
+                    review_result["citation_validation"] = validate_citations(
+                        entry["scenario"], result
+                    )
+                show_citation_validation(review_result)
+                scenario = REMEDIATION_SCENARIOS[entry["scenario"]]
+                st.write("Proposed action:", scenario["action"])
+                st.write("Current incident status:", eligible[incident_id]["status"])
+                saved = decisions.get(investigation_id)
+                if saved:
+                    st.write("Recorded decision:", saved["decision"].capitalize())
+                    if saved["after_error_rate"] is not None:
+                        st.write(
+                            f'Simulated {saved.get("metric", scenario["metric"])}: {saved["before_error_rate"]:.0f}% '
+                            f'→ {saved["after_error_rate"]:.0f}% '
+                            f'(target ≤ {saved["max_error_rate"]:.0f}%)'
+                        )
+                        st.write("Recovery verified:", "Yes" if saved["verified"] else "No")
+                    st.write("Status after decision:", saved["status"])
+                elif eligible[incident_id]["status"] == "OPEN":
+                    outcome_labels = {
+                        key: f'{scenario["metric"]} at {rate:.0f}%'
+                        for key, rate in scenario["outcomes"].items()
+                    }
+                    outcome = st.selectbox(
+                        "Simulated outcome if approved", list(outcome_labels),
+                        format_func=outcome_labels.get,
+                        key=f"recovery:{incident_id}:{investigation_id}",
+                    )
+                    approve, reject = st.columns(2)
+                    if approve.button("Approve and simulate"):
+                        submit_remediation(incident_id, investigation_id, "approve", outcome)
+                        st.rerun()
+                    if reject.button("Reject proposal"):
+                        submit_remediation(incident_id, investigation_id, "reject")
+                        st.rerun()
+        except APIError as error:
+            st.error(str(error))
+
+
+# ---------------------------------------
+# Module 5: AI Observability
+# ---------------------------------------
+
+elif page == "AI Observability":
+
+    st.header("AI Observability")
+
+    if not incidents:
+
+        st.info("Create an incident first.")
+
+    else:
+
+        selected_id = st.selectbox(
+            "Select Incident",
+            [item["id"] for item in incidents],
+            format_func=lambda incident_id: next(
+                item["title"]
+                for item in incidents
+                if item["id"] == incident_id
+            )
+        )
+
+        try:
+
+            metrics_response = get_llm_metrics(
+                selected_id
+            )
+
+            metrics = metrics_response["metrics"]
+
+            total_requests = len(metrics)
+
+            avg_latency = (
+                sum(
+                    item["latency_seconds"]
+                    for item in metrics
+                ) / total_requests
+                if total_requests else 0
+            )
+
+            total_tokens = sum(
+                item["input_tokens"]
+                + item["output_tokens"]
+                for item in metrics
+            )
+
+            col1, col2, col3 = st.columns(3)
+
+            col1.metric(
+                "LLM Requests",
+                total_requests
+            )
+
+            col2.metric(
+                "Average Latency",
+                f"{avg_latency:.2f}s"
+            )
+
+            col3.metric(
+                "Total Tokens",
+                total_tokens
+            )
+
+            st.subheader("LLM Trace Details")
+
+            if metrics:
+
+                metrics_df = pd.DataFrame(metrics)
+
+                st.dataframe(
+                    metrics_df,
+                    hide_index=True
+                )
+
+                st.bar_chart(
+                    metrics_df.set_index(
+                        "trace_id"
+                    )["latency_seconds"]
+                )
+
+            else:
+
+                st.info(
+                    "No AI requests recorded "
+                    "for this incident yet."
+                )
+
+            st.divider()
+
+            st.subheader("Incident Audit Trail")
+
+            audit_response = get_audit_events(
+                selected_id
+            )
+
+            events = audit_response["events"]
+
+            for event in events:
+
+                with st.expander(
+                    event["event_type"]
+                    + " | "
+                    + event["created_at"]
+                ):
+
+                    st.write(
+                        "Event ID:", event["id"]
+                    )
+
+                    st.json(event["details"])
+
+            if not events:
+
+                st.info("No audit events available.")
+
+        except APIError as error:
+
+            st.error(str(error))
+
+
+elif page == "Investigation Evaluation":
+    st.header("Investigation Evaluation")
+    st.caption("Rule-based checks on saved simulated investigations. Review the original text when wording affects a result.")
+    supported = {
+        incident["id"]: incident for incident in incidents
+        if incident["service"] in {"inventory-service", "order-service", "auth-service"}
+    }
+    if not supported:
+        st.info("Create an inventory or order incident and save a simulated investigation first.")
+    else:
+        selected_id = st.selectbox(
+            "Incident", list(supported),
+            format_func=lambda value: supported[value]["title"],
+            key="evaluation-incident",
+        )
+        try:
+            history = [
+                entry for entry in get_investigation_history(selected_id)
+                if entry["scenario"] in SCENARIOS
+            ]
+            if not history:
+                st.info("Run a simulated investigation for this incident to see its evaluation.")
+            else:
+                evaluated = [
+                    (entry, evaluate_investigation(entry["scenario"], entry["result"]))
+                    for entry in history
+                ]
+                st.dataframe([
+                    {
+                        "Scenario": SCENARIOS[entry["scenario"]]["label"],
+                        "Saved at (UTC)": entry["created_at"],
+                        **{name: "Pass" if passed else "Review" for name, passed in checks.items()},
+                        "Latency (s)": round(entry["result"]["metrics"]["latency_seconds"], 2),
+                    }
+                    for entry, checks in evaluated
+                ], hide_index=True)
+                for entry, _ in evaluated:
+                    scenario = SCENARIOS[entry["scenario"]]
+                    result = entry["result"]
+                    with st.expander(f'{scenario["label"]} · {entry["created_at"]}'):
+                        st.write("Expected diagnosis:", scenario["expected"])
+                        st.write("Required hypothesis citations:", ", ".join(sorted(scenario["references"])))
+                        st.write("Saved hypothesis:", result["hypothesis"])
+                        st.write("Saved next check:", result["next_check"])
+                        for line in result.get("evidence", []):
+                            st.text(line)
+        except APIError as error:
+            st.error(str(error))
